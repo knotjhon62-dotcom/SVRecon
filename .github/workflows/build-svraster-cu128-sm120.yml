@@ -1,0 +1,114 @@
+name: Build SVRaster - Win64 Py310 Torch271 CUDA128 sm120
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      DISTUTILS_USE_SDK: '1'
+      TORCH_CUDA_ARCH_LIST: '12.0'
+      MAX_JOBS: '2'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      NVCC_APPEND_FLAGS: '-Duint=unsigned'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          architecture: x64
+
+      - name: Ensure MSVC 14.39 is installed
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio not found' }
+          $toolsets = Join-Path $vs 'VC\Tools\MSVC'
+          if (-not (Get-ChildItem $toolsets -Directory -Filter '14.39.*' -ErrorAction SilentlyContinue)) {
+            $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+            $proc = Start-Process -FilePath $installer -ArgumentList @('modify', '--installPath', "`"$vs`"", '--add', 'Microsoft.VisualStudio.Component.VC.14.39.17.9.x86.x64', '--quiet', '--norestart') -Wait -PassThru
+            if ($proc.ExitCode -notin @(0,3010)) { throw "MSVC installation failed: $($proc.ExitCode)" }
+          }
+          if (-not (Get-ChildItem $toolsets -Directory -Filter '14.39.*' -ErrorAction SilentlyContinue)) { throw 'MSVC 14.39 not found' }
+
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+          use-github-cache: false
+          sub-packages: '["nvcc","cudart","thrust","cublas","cublas_dev","cusparse","cusparse_dev","cusolver","cusolver_dev","curand","curand_dev","cufft","cufft_dev","nvrtc","nvrtc_dev","nvjitlink","visual_studio_integration"]'
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          vsversion: '2022'
+          toolset: '14.39'
+
+      - name: Patch sources for Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd cuda
+          while IFS= read -r f; do
+            sed -i -E 's/\bnear\b/near_plane/g; s/\bfar\b/far_plane/g' "$f"
+            echo "patched near/far in $f"
+          done < <(grep -rlE '\b(near|far)\b' src binding.cpp --include='*.cu' --include='*.h' --include='*.cuh' --include='*.cpp' || true)
+
+      - name: Install exact build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install 'torch==2.7.1+cu128' --index-url https://download.pytorch.org/whl/cu128
+          if ($LASTEXITCODE -ne 0) { throw 'PyTorch installation failed' }
+          python -m pip install 'numpy==1.26.4' 'setuptools==69.5.1' wheel ninja packaging
+          if ($LASTEXITCODE -ne 0) { throw 'Build dependency installation failed' }
+          python -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.__version__ == '2.7.1+cu128'; assert torch.version.cuda == '12.8'"
+          if ($LASTEXITCODE -ne 0) { throw 'Wrong PyTorch build' }
+          if (-not $env:CUDA_PATH) { throw 'CUDA_PATH is missing' }
+          "CUDA_HOME=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+          $archs = & "$env:CUDA_PATH\bin\nvcc.exe" --list-gpu-code
+          if ($LASTEXITCODE -ne 0 -or ($archs -join ' ') -notmatch '\bsm_120\b') { throw 'nvcc does not support sm_120' }
+
+      - name: Build SVRaster wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Ensure MSVC link.exe takes precedence over Git's link.exe.
+          export PATH="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64:$PATH"
+          where.exe cl
+          where.exe link
+          python -m pip wheel ./cuda --no-build-isolation --no-deps -w dist -v 2>&1 | tee build.log
+
+      - name: Verify the newly built wheel imports
+        shell: pwsh
+        run: |
+          $wheel = Get-ChildItem dist -Filter 'svraster_cuda-*-cp310-cp310-win_amd64.whl' | Select-Object -First 1
+          if (-not $wheel) { throw 'SVRaster wheel missing' }
+          python -m pip install $wheel.FullName --no-deps --force-reinstall
+          if ($LASTEXITCODE -ne 0) { throw 'Wheel installation failed' }
+          python -c "import torch, svraster_cuda; from svraster_cuda import _C; print(torch.__version__, _C.__file__); print('SVRaster import OK')"
+          if ($LASTEXITCODE -ne 0) { throw 'SVRaster binary import failed' }
+
+      - name: Upload verified wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: svraster-win64-py310-torch271-cu128-sm120
+          path: dist/*.whl
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svraster-build-log-cu128-sm120
+          path: build.log
+          if-no-files-found: ignore
