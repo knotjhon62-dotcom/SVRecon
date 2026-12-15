@@ -14,7 +14,6 @@ jobs:
       TORCH_CUDA_ARCH_LIST: '12.0'
       MAX_JOBS: '2'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
-      NVCC_APPEND_FLAGS: '-Duint=unsigned'
 
     steps:
       - uses: actions/checkout@v4
@@ -58,10 +57,14 @@ jobs:
         run: |
           set -euo pipefail
           cd cuda
-          while IFS= read -r f; do
-            sed -i -E 's/\bnear\b/near_plane/g; s/\bfar\b/far_plane/g' "$f"
-            echo "patched near/far in $f"
-          done < <(grep -rlE '\b(near|far)\b' src binding.cpp --include='*.cu' --include='*.h' --include='*.cuh' --include='*.cpp' || true)
+          # Patch project sources only. A global -Duint=unsigned macro
+          # breaks CUDA 12.8 CCCL vector types (uint1 becomes unsigned1).
+          while IFS= read -r -d '' f; do
+            if grep -qE '\b(near|far|uint)\b' "$f"; then
+              sed -i -E 's/\bnear\b/near_plane/g; s/\bfar\b/far_plane/g; s/\buint\b/unsigned/g' "$f"
+              echo "patched $f"
+            fi
+          done < <(find src binding.cpp -type f \( -name '*.cu' -o -name '*.h' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \) -print0)
 
       - name: Install exact build dependencies
         shell: pwsh
