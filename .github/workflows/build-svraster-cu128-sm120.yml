@@ -82,6 +82,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($archs -join ' ') -notmatch '\bsm_120\b') { throw 'nvcc does not support sm_120' }
 
       - name: Build SVRaster wheel
+        id: build_wheel
         shell: bash
         run: |
           set -euo pipefail
@@ -89,29 +90,71 @@ jobs:
           export PATH="$(cygpath -u "$VCToolsInstallDir")/bin/Hostx64/x64:$PATH"
           where.exe cl
           where.exe link
+          mkdir -p dist
           python -m pip wheel ./cuda --no-build-isolation --no-deps -w dist -v 2>&1 | tee build.log
 
-      - name: Verify the newly built wheel imports
-        shell: pwsh
-        run: |
-          $wheel = Get-ChildItem dist -Filter 'svraster_cuda-*-cp310-cp310-win_amd64.whl' | Select-Object -First 1
-          if (-not $wheel) { throw 'SVRaster wheel missing' }
-          python -m pip install $wheel.FullName --no-deps --force-reinstall
-          if ($LASTEXITCODE -ne 0) { throw 'Wheel installation failed' }
-          python -c "import torch, svraster_cuda; from svraster_cuda import _C; print(torch.__version__, _C.__file__); print('SVRaster import OK')"
-          if ($LASTEXITCODE -ne 0) { throw 'SVRaster binary import failed' }
-
-      - name: Upload verified wheel
+      # Publish first. A runner without an NVIDIA driver may fail the import.
+      - name: Upload compiled wheel
+        if: ${{ always() && steps.build_wheel.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: svraster-win64-py310-torch271-cu128-sm120
-          path: dist/*.whl
+          path: dist/svraster_cuda-*-cp310-cp310-win_amd64.whl
           if-no-files-found: error
+          retention-days: 30
+          overwrite: true
 
-      - name: Upload build log
+      - name: Verify installed wheel and capture diagnostics
+        if: ${{ !cancelled() && steps.build_wheel.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+          shopt -s nullglob
+          wheels=(dist/svraster_cuda-*-cp310-cp310-win_amd64.whl)
+          if [[ ${#wheels[@]} -ne 1 ]]; then
+            echo "Expected exactly one SVRaster wheel."
+            ls -la dist
+            exit 1
+          fi
+          wheel="${wheels[0]}"
+          sha256sum "$wheel"
+          python -m zipfile -t "$wheel"
+          python -m pip install "$wheel" --no-deps --force-reinstall
+          python -I -u - <<'PYTHON'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+          import sys
+          import torch
+
+          print("Python", sys.version, sys.executable)
+          print("Torch", torch.__version__, "CUDA", torch.version.cuda)
+          print("GPU available", torch.cuda.is_available())
+          package = importlib.metadata.distribution("svraster_cuda")
+          directory = Path(package.locate_file("svraster_cuda")).resolve()
+          print("Installed binaries", list(directory.glob("*.pyd")))
+          # Python 3.8+ requires explicit DLL search directories on Windows.
+          handles = []
+          for folder in (Path(torch.__file__).parent / "lib", Path(os.environ["CUDA_PATH"]) / "bin"):
+              if folder.is_dir():
+                  handles.append(os.add_dll_directory(str(folder)))
+          from svraster_cuda import _C
+          binary = Path(_C.__file__).resolve()
+          if binary.parent != directory or binary.suffix.lower() != ".pyd":
+              raise RuntimeError(f"Unexpected extension path: {binary}")
+          print("SVRaster import OK", binary)
+          PYTHON
+          } 2>&1 | tee verification.log
+
+      - name: Upload build and verification logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: svraster-build-log-cu128-sm120
-          path: build.log
-          if-no-files-found: ignore
+          path: |
+            build.log
+            verification.log
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
